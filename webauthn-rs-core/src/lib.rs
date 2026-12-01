@@ -27,6 +27,13 @@
 #![deny(clippy::needless_pass_by_value)]
 #![deny(clippy::trivially_copy_pass_by_ref)]
 
+#[cfg(all(feature = "openssl-provider", feature = "native-only"))]
+compile_error!(
+    "OpenSSL and native-only WebAuthn builds are mutually exclusive; disable default features"
+);
+#[cfg(not(any(feature = "openssl-provider", feature = "native-only")))]
+compile_error!("select openssl-provider (Standard) or native-only (explicit qualification build)");
+
 #[macro_use]
 extern crate tracing;
 
@@ -37,7 +44,9 @@ mod constants;
 
 pub mod attestation;
 pub mod crypto;
+#[cfg(feature = "openssl-provider")]
 pub mod fake;
+pub mod provider;
 
 mod core;
 pub mod error;

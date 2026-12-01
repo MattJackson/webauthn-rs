@@ -3,6 +3,9 @@ use std::env;
 const OPENSSL_DOC: &str = "https://github.com/kanidm/webauthn-rs/blob/master/OpenSSL.md";
 
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_OPENSSL_PROVIDER").is_none() {
+        return;
+    }
     println!();
     if let Ok(v) = env::var("DEP_OPENSSL_VERSION_NUMBER") {
         let version =

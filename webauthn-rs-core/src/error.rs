@@ -1,9 +1,9 @@
 //! Possible errors that may occur during Webauthn Operation processing
 
 use base64::DecodeError as b64DecodeError;
-use openssl::error::ErrorStack as OpenSSLErrorStack;
 use serde_cbor_2::error::Error as CBORError;
 use serde_json::error::Error as JSONError;
+use webauthn_attestation_ca::certificate::Error as OpenSSLErrorStack;
 // use serde::{Deserialize, Serialize};
 // use nom::Err as NOMError;
 
@@ -14,6 +14,8 @@ pub type WebauthnResult<T> = core::result::Result<T, WebauthnError>;
 #[derive(Debug, thiserror::Error)]
 #[allow(missing_docs)]
 pub enum WebauthnError {
+    #[error("Explicit cryptographic provider failed: {0}")]
+    CryptoProvider(String),
     #[error("The configuration was invalid")]
     Configuration,
 

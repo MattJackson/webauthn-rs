@@ -15,16 +15,19 @@
 
 #![warn(missing_docs)]
 
-use rand::prelude::*;
+use crate::provider::CryptoProvider;
+#[cfg(feature = "openssl-provider")]
+use crate::provider::StandardProvider;
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
 use crate::attestation::{
-    verify_android_key_attestation, verify_apple_anonymous_attestation,
-    verify_attestation_ca_chain, verify_fidou2f_attestation, verify_packed_attestation,
-    verify_tpm_attestation,
+    verify_android_key_attestation, verify_apple_anonymous_attestation, verify_fidou2f_attestation,
+    verify_packed_attestation, verify_tpm_attestation,
 };
 use crate::constants::CHALLENGE_SIZE_BYTES;
+#[cfg(feature = "openssl-provider")]
 use crate::crypto::compute_sha256;
 use crate::error::WebauthnError;
 use crate::internals::*;
@@ -49,6 +52,7 @@ use crate::proto::*;
 /// as much as possible.
 #[derive(Debug, Clone)]
 pub struct WebauthnCore {
+    provider: Arc<dyn CryptoProvider>,
     rp_name: String,
     rp_id: String,
     rp_id_hash: [u8; 32],
@@ -197,6 +201,7 @@ impl WebauthnCore {
     /// * That you are responsible for UPHOLDING many invariants within webauthn that are NOT DOCUMENTED in the webauthn specification
     ///
     /// Seriously. Use `webauthn-rs` instead.
+    #[cfg(feature = "openssl-provider")]
     pub fn new_unsafe_experts_only(
         rp_name: &str,
         rp_id: &str,
@@ -207,6 +212,7 @@ impl WebauthnCore {
     ) -> Self {
         let rp_id_hash = compute_sha256(rp_id.as_bytes());
         WebauthnCore {
+            provider: Arc::new(StandardProvider),
             rp_name: rp_name.to_string(),
             rp_id: rp_id.to_string(),
             rp_id_hash,
@@ -220,14 +226,47 @@ impl WebauthnCore {
         }
     }
 
+    /// Explicit primitive provider with all protocol policies and serialized state unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_provider(
+        rp_name: &str,
+        rp_id: &str,
+        allowed_origins: Vec<Url>,
+        authenticator_timeout: Duration,
+        allow_subdomains_origin: Option<bool>,
+        allow_any_port: Option<bool>,
+        provider: Arc<dyn CryptoProvider>,
+    ) -> Result<Self, WebauthnError> {
+        let rp_id_hash = provider.sha256(rp_id.as_bytes())?;
+        Ok(Self {
+            rp_name: rp_name.to_string(),
+            rp_id: rp_id.to_string(),
+            rp_id_hash,
+            allowed_origins,
+            authenticator_timeout,
+            require_valid_counter_value: true,
+            ignore_unsupported_attestation_formats: true,
+            allow_cross_origin: false,
+            allow_subdomains_origin: allow_subdomains_origin.unwrap_or(false),
+            allow_any_port: allow_any_port.unwrap_or(false),
+            provider,
+        })
+    }
+
+    /// The explicitly selected immutable cryptographic provider.
+    pub fn crypto_provider(&self) -> &dyn CryptoProvider {
+        self.provider.as_ref()
+    }
+
     /// Get the currently configured origins
     pub fn get_allowed_origins(&self) -> &[Url] {
         &self.allowed_origins
     }
 
-    fn generate_challenge(&self) -> Challenge {
-        let mut rng = rand::rng();
-        Challenge::new(rng.random::<[u8; CHALLENGE_SIZE_BYTES]>().to_vec())
+    fn generate_challenge(&self) -> Result<Challenge, WebauthnError> {
+        let mut bytes = [0; CHALLENGE_SIZE_BYTES];
+        self.provider.fill_random(&mut bytes)?;
+        Ok(Challenge::new(bytes.to_vec()))
     }
 
     /// Generate a new challenge builder for client registration. This is the first step in
@@ -293,7 +332,7 @@ impl WebauthnCore {
             hints,
         } = challenge_builder;
 
-        let challenge = self.generate_challenge();
+        let challenge = self.generate_challenge()?;
 
         let resident_key = if require_resident_key {
             Some(ResidentKeyRequirement::Required)
@@ -515,7 +554,9 @@ impl WebauthnCore {
         //
         // First you have to decode this from base64!!! This really could just be implementation
         // specific though ...
-        let client_data_json_hash = compute_sha256(data.client_data_json_bytes.as_slice());
+        let client_data_json_hash = self
+            .provider
+            .sha256(data.client_data_json_bytes.as_slice())?;
 
         // Perform CBOR decoding on the attestationObject field of the AuthenticatorAttestationResponse
         // structure to obtain the attestation statement format fmt, the authenticator data authData,
@@ -604,24 +645,37 @@ impl WebauthnCore {
 
         let (attestation_data, attestation_metadata) = match attest_format {
             AttestationFormat::FIDOU2F => (
-                verify_fidou2f_attestation(acd, &data.attestation_object, &client_data_json_hash)?,
+                verify_fidou2f_attestation(
+                    self.provider.as_ref(),
+                    acd,
+                    &data.attestation_object,
+                    &client_data_json_hash,
+                )?,
                 AttestationMetadata::None,
             ),
-            AttestationFormat::Packed => {
-                verify_packed_attestation(acd, &data.attestation_object, &client_data_json_hash)?
-            }
+            AttestationFormat::Packed => verify_packed_attestation(
+                self.provider.as_ref(),
+                acd,
+                &data.attestation_object,
+                &client_data_json_hash,
+            )?,
             // AttestationMetadata::None,
-            AttestationFormat::Tpm => {
-                verify_tpm_attestation(acd, &data.attestation_object, &client_data_json_hash)?
-            }
+            AttestationFormat::Tpm => verify_tpm_attestation(
+                self.provider.as_ref(),
+                acd,
+                &data.attestation_object,
+                &client_data_json_hash,
+            )?,
             // AttestationMetadata::None,
             AttestationFormat::AppleAnonymous => verify_apple_anonymous_attestation(
+                self.provider.as_ref(),
                 acd,
                 &data.attestation_object,
                 &client_data_json_hash,
             )?,
             // AttestationMetadata::None,
             AttestationFormat::AndroidKey => verify_android_key_attestation(
+                self.provider.as_ref(),
                 acd,
                 &data.attestation_object,
                 &client_data_json_hash,
@@ -635,7 +689,7 @@ impl WebauthnCore {
         let credential: Credential = Credential::new(
             acd,
             &data.attestation_object.auth_data,
-            COSEKey::try_from(&acd.credential_pk)?,
+            COSEKey::from_cbor_with_provider(&acd.credential_pk, self.provider.as_ref())?,
             policy,
             ParsedAttestation {
                 data: attestation_data,
@@ -669,7 +723,7 @@ impl WebauthnCore {
 
         let attested_ca_crt = if let Some(ca_list) = attestation_cas {
             // If given a set of ca's assert that our attestation actually matched one.
-            let ca_crt = verify_attestation_ca_chain(
+            let ca_crt = self.provider.verify_attestation_ca_chain(
                 &credential.attestation.data,
                 ca_list,
                 danger_disable_certificate_time_checks,
@@ -688,7 +742,8 @@ impl WebauthnCore {
             None
         };
 
-        debug!("attested_ca_crt = {:?}", attested_ca_crt);
+        // Avoid X509 Debug, which reconstructs an OpenSSL public key.
+        debug!(attested_ca = attested_ca_crt.is_some());
 
         // Assert that the aaguid of the device, is within the authority of this CA (if
         // a list of aaguids was provided, and the ca blanket allows verification).
@@ -828,7 +883,10 @@ impl WebauthnCore {
         let has_appid_enabled = rsp.extensions.appid.unwrap_or(false);
 
         let appid_hash = if has_appid_enabled {
-            appid.as_ref().map(|id| compute_sha256(id.as_bytes()))
+            appid
+                .as_ref()
+                .map(|id| self.provider.sha256(id.as_bytes()))
+                .transpose()?
         } else {
             None
         };
@@ -911,7 +969,7 @@ impl WebauthnCore {
         debug!("extensions: {:?}", data.authenticator_data.extensions);
 
         // Let hash be the result of computing a hash over the cData using SHA-256.
-        let client_data_json_hash = compute_sha256(data.client_data_bytes.as_slice());
+        let client_data_json_hash = self.provider.sha256(data.client_data_bytes.as_slice())?;
 
         // Using the credential public key, verify that sig is a valid signature
         // over the binary concatenation of authData and hash.
@@ -925,9 +983,9 @@ impl WebauthnCore {
             .copied()
             .collect();
 
-        let verified = cred
-            .cred
-            .verify_signature(&data.signature, &verification_data)?;
+        let verified =
+            self.provider
+                .verify_cose_signature(&cred.cred, &data.signature, &verification_data)?;
 
         if !verified {
             return Err(WebauthnError::AuthenticationFailure);
@@ -995,7 +1053,7 @@ impl WebauthnCore {
             hints,
         } = challenge_builder;
 
-        let chal = self.generate_challenge();
+        let chal = self.generate_challenge()?;
 
         // Get the user's existing creds if any.
         let ac = creds
@@ -1274,7 +1332,7 @@ impl WebauthnCore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "openssl-provider"))]
 mod tests {
     #![allow(clippy::panic)]
 

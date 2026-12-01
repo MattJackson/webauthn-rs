@@ -2,18 +2,20 @@
 //! This contains a transparent type allowing callbacks to
 //! make attestation decisions.
 
-use crate::crypto::{
-    check_extension, compute_sha256, only_hash_from_type, verify_signature, TpmSanData,
-};
+use crate::crypto::{check_extension, only_hash_from_type, TpmSanData};
 use crate::error::WebauthnError;
 use crate::internals::*;
 use crate::proto::*;
+#[cfg(feature = "openssl-provider")]
 use openssl::hash::MessageDigest;
+#[cfg(feature = "openssl-provider")]
 use openssl::stack;
-use openssl::x509;
+#[cfg(feature = "openssl-provider")]
 use openssl::x509::store;
+#[cfg(feature = "openssl-provider")]
 use openssl::x509::verify;
 use uuid::Uuid;
+use webauthn_attestation_ca::certificate as x509;
 use x509_parser::oid_registry::Oid;
 use x509_parser::prelude::GeneralName;
 use x509_parser::x509::X509Version;
@@ -342,6 +344,7 @@ where
 // Perform the Verification procedure for 8.2. Packed Attestation Statement Format
 // https://w3c.github.io/webauthn/#sctn-packed-attestation
 pub(crate) fn verify_packed_attestation(
+    provider: &dyn crate::provider::CryptoProvider,
     acd: &AttestedCredentialData,
     att_obj: &AttestationObject<Registration>,
     client_data_hash: &[u8],
@@ -399,7 +402,8 @@ pub(crate) fn verify_packed_attestation(
                 .first()
                 .ok_or(WebauthnError::AttestationStatementX5CInvalid)?;
 
-            trace!(?attestn_cert);
+            // X509 Debug extracts an OpenSSL key; log only structural certificate metadata.
+            trace!(certificate_der_len = attestn_cert.to_der()?.len());
 
             // Verify that sig is a valid signature over the concatenation of authenticatorData
             // and clientDataHash using the attestation public key in attestnCert with the
@@ -415,7 +419,9 @@ pub(crate) fn verify_packed_attestation(
                 .get(&serde_cbor_2::Value::Text("sig".to_string()))
                 .ok_or(WebauthnError::AttestationStatementSigMissing)
                 .and_then(|s| cbor_try_bytes!(s))
-                .and_then(|sig| verify_signature(alg, attestn_cert, sig, &verification_data))?;
+                .and_then(|sig| {
+                    provider.verify_x509_signature(alg, attestn_cert, sig, &verification_data)
+                })?;
 
             if !is_valid_signature {
                 trace!("packed x509 signature invalid");
@@ -455,7 +461,8 @@ pub(crate) fn verify_packed_attestation(
         }
         (None, None) => {
             // 4. If neither x5c nor ecdaaKeyId is present, self attestation is in use.
-            let credential_public_key = COSEKey::try_from(&acd.credential_pk)?;
+            let credential_public_key =
+                COSEKey::from_cbor_with_provider(&acd.credential_pk, provider)?;
 
             // 4.a. Validate that alg matches the algorithm of the credentialPublicKey in authenticatorData.
             if alg != credential_public_key.type_ {
@@ -473,7 +480,9 @@ pub(crate) fn verify_packed_attestation(
                 .get(&serde_cbor_2::Value::Text("sig".to_string()))
                 .ok_or(WebauthnError::AttestationStatementSigMissing)
                 .and_then(|s| cbor_try_bytes!(s))
-                .and_then(|sig| credential_public_key.verify_signature(sig, &verification_data))?;
+                .and_then(|sig| {
+                    provider.verify_cose_signature(&credential_public_key, sig, &verification_data)
+                })?;
 
             if !is_valid_signature {
                 trace!("Invalid Self Attestation Signature");
@@ -576,6 +585,7 @@ pub fn assert_packed_attest_req(pubk: &x509::X509) -> Result<(), WebauthnError> 
 // https://w3c.github.io/webauthn/#fido-u2f-attestation
 // https://medium.com/@herrjemand/verifying-fido-u2f-attestations-in-fido2-f83fab80c355
 pub(crate) fn verify_fidou2f_attestation(
+    provider: &dyn crate::provider::CryptoProvider,
     acd: &AttestedCredentialData,
     att_obj: &AttestationObject<Registration>,
     client_data_hash: &[u8],
@@ -639,7 +649,7 @@ pub(crate) fn verify_fidou2f_attestation(
 
     // Convert the COSE_KEY formatted credentialPublicKey (see Section 7 of [RFC8152]) to Raw ANSI X9.62 public key format (see ALG_KEY_ECC_X962_RAW in Section 3.6.2 Public Key Representation Formats of [FIDO-Registry]).
 
-    let credential_public_key = COSEKey::try_from(&acd.credential_pk)?;
+    let credential_public_key = COSEKey::from_cbor_with_provider(&acd.credential_pk, provider)?;
 
     let public_key_u2f = credential_public_key.get_alg_key_ecc_x962_raw()?;
 
@@ -655,7 +665,8 @@ pub(crate) fn verify_fidou2f_attestation(
         .collect();
 
     // Verify the sig using verificationData and certificate public key per [SEC1].
-    let verified = verify_signature(alg, cerificate_public_key, sig, &verification_data)?;
+    let verified =
+        provider.verify_x509_signature(alg, cerificate_public_key, sig, &verification_data)?;
 
     if !verified {
         error!("signature verification failed!");
@@ -672,6 +683,7 @@ pub(crate) fn verify_fidou2f_attestation(
 
 // https://w3c.github.io/webauthn/#sctn-tpm-attestation
 pub(crate) fn verify_tpm_attestation(
+    provider: &dyn crate::provider::CryptoProvider,
     acd: &AttestedCredentialData,
     att_obj: &AttestationObject<Registration>,
     client_data_hash: &[u8],
@@ -778,7 +790,7 @@ pub(crate) fn verify_tpm_attestation(
 
     // Verify that the public key specified by the parameters and unique fields of pubArea is
     // identical to the credentialPublicKey in the attestedCredentialData in authenticatorData.
-    let credential_public_key = COSEKey::try_from(&acd.credential_pk)?;
+    let credential_public_key = COSEKey::from_cbor_with_provider(&acd.credential_pk, provider)?;
 
     // Check the algo is the same
     match (
@@ -878,7 +890,7 @@ pub(crate) fn verify_tpm_attestation(
             let hname = match pubarea.name_alg {
                 TpmAlgId::Sha256 => {
                     let mut v = vec![0, 11];
-                    let r = compute_sha256(pubarea_bytes);
+                    let r = provider.sha256(pubarea_bytes)?;
                     v.append(&mut r.to_vec());
                     v
                 }
@@ -907,7 +919,7 @@ pub(crate) fn verify_tpm_attestation(
         TpmtSignature::RawSignature(dsig) => {
             // Alg was pre-loaded into the x509 struct during parsing
             // so we should just be able to verify
-            verify_signature(alg, aik_cert, &dsig, certinfo_bytes)?
+            provider.verify_x509_signature(alg, aik_cert, &dsig, certinfo_bytes)?
         }
     };
 
@@ -951,8 +963,7 @@ pub(crate) fn assert_tpm_attest_req(x509: &x509::X509) -> Result<(), WebauthnErr
     }
 
     // Subject field MUST be set to empty.
-    let subject_name_ref = x509.subject_name();
-    if subject_name_ref.entries().count() != 0 {
+    if x509_cert.subject().iter_attributes().count() != 0 {
         return Err(WebauthnError::AttestationCertificateRequirementsNotMet);
     }
 
@@ -1022,6 +1033,7 @@ pub(crate) fn assert_tpm_attest_req(x509: &x509::X509) -> Result<(), WebauthnErr
 }
 
 pub(crate) fn verify_apple_anonymous_attestation(
+    provider: &dyn crate::provider::CryptoProvider,
     acd: &AttestedCredentialData,
     att_obj: &AttestationObject<Registration>,
     client_data_hash: &[u8],
@@ -1042,7 +1054,7 @@ pub(crate) fn verify_apple_anonymous_attestation(
     let x5c_array_ref =
         cbor_try_array!(x5c_value).map_err(|_| WebauthnError::AttestationStatementX5CInvalid)?;
 
-    let credential_public_key = COSEKey::try_from(&acd.credential_pk)?;
+    let credential_public_key = COSEKey::from_cbor_with_provider(&acd.credential_pk, provider)?;
     let alg = credential_public_key.type_;
 
     let arr_x509: Result<Vec<_>, _> = x5c_array_ref
@@ -1069,14 +1081,14 @@ pub(crate) fn verify_apple_anonymous_attestation(
         .collect();
 
     // 3. Perform SHA-256 hash of nonceToHash to produce nonce.
-    let nonce = compute_sha256(&nonce_to_hash);
+    let nonce = provider.sha256(&nonce_to_hash)?;
 
     // 4. Verify that nonce equals the value of the extension with OID ( 1.2.840.113635.100.8.2 ) in credCert. The nonce here is used to prove that the attestation is live and to protect the integrity of the authenticatorData and the client data.
 
     validate_extension::<AppleAnonymousNonce>(attestn_cert, &nonce)?;
 
     // 5. Verify credential public key matches the Subject Public Key of credCert.
-    let subject_public_key = COSEKey::try_from((alg, attestn_cert))?;
+    let subject_public_key = provider.cose_from_x509(alg, attestn_cert)?;
 
     if credential_public_key != subject_public_key {
         return Err(WebauthnError::AttestationCredentialSubjectKeyMismatch);
@@ -1091,6 +1103,7 @@ pub(crate) fn verify_apple_anonymous_attestation(
 
 /// <https://www.w3.org/TR/webauthn-3/#sctn-android-key-attestation>
 pub(crate) fn verify_android_key_attestation(
+    provider: &dyn crate::provider::CryptoProvider,
     acd: &AttestedCredentialData,
     att_obj: &AttestationObject<Registration>,
     client_data_hash: &[u8],
@@ -1158,7 +1171,7 @@ pub(crate) fn verify_android_key_attestation(
 
     // 2. Verify that sig is a valid signature over the concatenation of authenticatorData and clientDataHash using the public key in the first certificate in x5c with the algorithm specified in alg.
 
-    let verified = verify_signature(alg, attestn_cert, sig, &data_to_verify)?;
+    let verified = provider.verify_x509_signature(alg, attestn_cert, sig, &data_to_verify)?;
 
     if !verified {
         error!("signature verification failed!");
@@ -1166,8 +1179,8 @@ pub(crate) fn verify_android_key_attestation(
     }
 
     // 3. Verify that the public key in the first certificate in x5c matches the credentialPublicKey in the attestedCredentialData in authenticatorData.
-    let credential_public_key = COSEKey::try_from(&acd.credential_pk)?;
-    let subject_public_key = COSEKey::try_from((credential_public_key.type_, attestn_cert))?;
+    let credential_public_key = COSEKey::from_cbor_with_provider(&acd.credential_pk, provider)?;
+    let subject_public_key = provider.cose_from_x509(credential_public_key.type_, attestn_cert)?;
 
     if credential_public_key != subject_public_key {
         return Err(WebauthnError::AttestationCredentialSubjectKeyMismatch);
@@ -1195,11 +1208,13 @@ pub(crate) fn verify_android_key_attestation(
 }
 
 /// Verify the attestation chain
+#[cfg(feature = "openssl-provider")]
 pub fn verify_attestation_ca_chain<'a>(
     att_data: &'_ ParsedAttestationData,
     ca_list: &'a AttestationCaList,
     danger_disable_certificate_time_checks: bool,
 ) -> Result<Option<&'a AttestationCa>, WebauthnError> {
+    use openssl::x509;
     // If the ca_list is empty, Immediately fail since no valid attestation can be created.
     if ca_list.cas().is_empty() {
         return Err(WebauthnError::AttestationCertificateTrustStoreEmpty);

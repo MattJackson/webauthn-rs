@@ -14,7 +14,9 @@ homepage = { workspace = true }
 repository = { workspace = true }
 
 [features]
-default = []
+default = ["openssl-provider"]
+openssl-provider = ["dep:openssl", "dep:openssl-sys", "webauthn-attestation-ca/openssl-provider"]
+native-only = ["webauthn-attestation-ca/native-only"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
@@ -23,7 +25,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 base64.workspace = true
 base64urlsafedata.workspace = true
 hex.workspace = true
-webauthn-attestation-ca.workspace = true
+webauthn-attestation-ca = { path = "../attestation-ca", version = "=0.5.5", default-features = false }
 webauthn-rs-proto.workspace = true
 serde.workspace = true
 serde_cbor_2.workspace = true
@@ -31,8 +33,8 @@ serde_json.workspace = true
 nom.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-openssl.workspace = true
-openssl-sys.workspace = true
+openssl = { workspace = true, optional = true }
+openssl-sys = { workspace = true, optional = true }
 # We could consider replacing this with openssl rand.
 rand.workspace = true
 rand_chacha.workspace = true

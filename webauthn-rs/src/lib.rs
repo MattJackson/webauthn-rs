@@ -184,6 +184,13 @@
 #![deny(clippy::needless_pass_by_value)]
 #![deny(clippy::trivially_copy_pass_by_ref)]
 
+#[cfg(all(feature = "openssl-provider", feature = "native-only"))]
+compile_error!(
+    "OpenSSL and native-only WebAuthn builds are mutually exclusive; disable default features"
+);
+#[cfg(not(any(feature = "openssl-provider", feature = "native-only")))]
+compile_error!("select openssl-provider (Standard) or native-only (explicit qualification build)");
+
 #[macro_use]
 extern crate tracing;
 
@@ -199,6 +206,7 @@ use webauthn_rs_core::WebauthnCore;
 use crate::interface::*;
 
 /// Fake `CredentialID` generator. See [WebauthnFakeCredentialGenerator](fake::WebauthnFakeCredentialGenerator) for more details.
+#[cfg(feature = "openssl-provider")]
 pub mod fake {
     pub use webauthn_rs_core::fake::*;
 }
@@ -226,6 +234,7 @@ pub mod prelude {
         COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, COSEKeyTypeId, COSEOKPKey, COSERSAKey,
         ECDSACurve, EDDSACurve,
     };
+    pub use webauthn_rs_core::provider::{CryptoProvider, StandardProvider};
 }
 
 /// The [Webauthn recommended authenticator interaction timeout][0].
@@ -237,6 +246,7 @@ pub const DEFAULT_AUTHENTICATOR_TIMEOUT: Duration = Duration::from_secs(300);
 /// properties that apply to all webauthn operations of this service.
 #[derive(Debug)]
 pub struct WebauthnBuilder<'a> {
+    provider: std::sync::Arc<dyn webauthn_rs_core::provider::CryptoProvider>,
     rp_name: Option<&'a str>,
     rp_id: &'a str,
     allowed_origins: Vec<Url>,
@@ -293,6 +303,7 @@ impl<'a> WebauthnBuilder<'a> {
 
         if valid {
             Ok(WebauthnBuilder {
+                provider: std::sync::Arc::new(webauthn_rs_core::provider::StandardProvider),
                 rp_name: None,
                 rp_id,
                 allowed_origins: vec![rp_origin.to_owned()],
@@ -306,6 +317,16 @@ impl<'a> WebauthnBuilder<'a> {
             error!("rp_id is not an effective_domain of rp_origin");
             Err(WebauthnError::Configuration)
         }
+    }
+
+    /// Select cryptographic primitives explicitly; all WebAuthn protocol policy is unchanged.
+    /// This does not qualify a deployment or remove unsupported existing credentials.
+    pub fn crypto_provider(
+        mut self,
+        provider: std::sync::Arc<dyn webauthn_rs_core::provider::CryptoProvider>,
+    ) -> Self {
+        self.provider = provider;
+        self
     }
 
     /// Setting this flag to true allows subdomains to be considered valid in Webauthn operations.
@@ -400,14 +421,15 @@ impl<'a> WebauthnBuilder<'a> {
     /// ```
     pub fn build(self) -> WebauthnResult<Webauthn> {
         Ok(Webauthn {
-            core: WebauthnCore::new_unsafe_experts_only(
+            core: WebauthnCore::new_with_provider(
                 self.rp_name.unwrap_or(self.rp_id),
                 self.rp_id,
                 self.allowed_origins,
                 self.timeout,
                 Some(self.allow_subdomains),
                 Some(self.allow_any_port),
-            ),
+                self.provider,
+            )?,
             algorithms: self.algorithms,
             user_presence_only_security_keys: self.user_presence_only_security_keys,
         })

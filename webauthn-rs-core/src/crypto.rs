@@ -5,6 +5,7 @@
 
 #![allow(non_camel_case_types)]
 
+#[cfg(feature = "openssl-provider")]
 use openssl::{bn, ec, hash, nid, pkey, rsa, sha, sign, x509};
 
 use super::error::*;
@@ -20,6 +21,7 @@ use x509_parser::prelude::{X509Error, X509Name};
 //   has resources and investment into it's maintenance, so we can a least
 //   assert a higher level of confidence in it that <backyard crypto here>.
 
+#[cfg(feature = "openssl-provider")]
 fn pkey_verify_signature(
     pkey: &pkey::PKeyRef<pkey::Public>,
     stype: COSEAlgorithm,
@@ -57,6 +59,7 @@ fn pkey_verify_signature(
 }
 
 /// Validate an x509 signature is valid for the supplied data
+#[cfg(feature = "openssl-provider")]
 pub fn verify_signature(
     alg: COSEAlgorithm,
     pubk: &x509::X509,
@@ -175,6 +178,7 @@ impl<'a> TryFrom<&'a X509Name<'a>> for TpmSanData<'a> {
     }
 }
 
+#[cfg(feature = "openssl-provider")]
 impl TryFrom<nid::Nid> for ECDSACurve {
     type Error = WebauthnError;
     fn try_from(nid: nid::Nid) -> Result<Self, Self::Error> {
@@ -187,6 +191,7 @@ impl TryFrom<nid::Nid> for ECDSACurve {
     }
 }
 
+#[cfg(feature = "openssl-provider")]
 impl ECDSACurve {
     fn to_openssl_nid(&self) -> nid::Nid {
         match self {
@@ -228,6 +233,15 @@ pub(crate) fn only_hash_from_type(
 impl TryFrom<&serde_cbor_2::Value> for COSEKey {
     type Error = WebauthnError;
     fn try_from(d: &serde_cbor_2::Value) -> Result<COSEKey, Self::Error> {
+        Self::from_cbor_with_provider(d, &crate::provider::StandardProvider)
+    }
+}
+impl COSEKey {
+    /// Parse exactly the existing COSE encoding and use the explicitly selected key validator.
+    pub fn from_cbor_with_provider(
+        d: &serde_cbor_2::Value,
+        provider: &dyn crate::provider::CryptoProvider,
+    ) -> Result<Self, WebauthnError> {
         let m = cbor_try_map!(d)?;
 
         // See also https://tools.ietf.org/html/rfc8152#section-3.1
@@ -323,7 +337,7 @@ impl TryFrom<&serde_cbor_2::Value> for COSEKey {
             //     consistent and reject a key if they are not."
             // this means feeding the values to openssl to validate them for us!
 
-            cose_key.validate()?;
+            provider.validate_cose_key(&cose_key)?;
             // return it
             Ok(cose_key)
         } else if key_type == (COSEKeyTypeId::EC_RSA as i128) && (type_ == COSEAlgorithm::RS256) {
@@ -362,7 +376,7 @@ impl TryFrom<&serde_cbor_2::Value> for COSEKey {
                 }),
             };
 
-            cose_key.validate()?;
+            provider.validate_cose_key(&cose_key)?;
             // return it
             Ok(cose_key)
         } else if key_type == (COSEKeyTypeId::EC_OKP as i128) && (type_ == COSEAlgorithm::EDDSA) {
@@ -411,7 +425,7 @@ impl TryFrom<&serde_cbor_2::Value> for COSEKey {
             //   "   Applications MUST check that the curve and the key type are
             //     consistent and reject a key if they are not."
             // this means feeding the values to openssl to validate them for us!
-            cose_key.validate()?;
+            provider.validate_cose_key(&cose_key)?;
             // return it
             Ok(cose_key)
         } else {
@@ -421,6 +435,7 @@ impl TryFrom<&serde_cbor_2::Value> for COSEKey {
     }
 }
 
+#[cfg(feature = "openssl-provider")]
 impl TryFrom<(COSEAlgorithm, &x509::X509)> for COSEKey {
     type Error = WebauthnError;
     fn try_from((alg, pubk): (COSEAlgorithm, &x509::X509)) -> Result<COSEKey, Self::Error> {
@@ -503,11 +518,13 @@ impl COSEKey {
         }
     }
 
+    #[cfg(feature = "openssl-provider")]
     pub(crate) fn validate(&self) -> Result<(), WebauthnError> {
         self.get_openssl_pkey().map(|_| ())
     }
 
     /// Retrieve the public key of this COSEKey as an OpenSSL structure
+    #[cfg(feature = "openssl-provider")]
     pub fn get_openssl_pkey(&self) -> Result<pkey::PKey<pkey::Public>, WebauthnError> {
         match &self.key {
             COSEKeyType::EC_EC2(ec2k) => {
@@ -555,6 +572,7 @@ impl COSEKey {
     }
 
     /// Verifies data was signed with this [COSEKey].
+    #[cfg(feature = "openssl-provider")]
     pub fn verify_signature(
         &self,
         signature: &[u8],
@@ -566,13 +584,14 @@ impl COSEKey {
 }
 
 /// Compute the sha256 of a slice of data.
+#[cfg(feature = "openssl-provider")]
 pub fn compute_sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = sha::Sha256::new();
     hasher.update(data);
     hasher.finish()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "openssl-provider"))]
 mod tests {
     #![allow(clippy::panic)]
 

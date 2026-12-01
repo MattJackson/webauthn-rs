@@ -2,10 +2,21 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(
+    all(doc, not(doctest)),
+    feature = "attestation",
+    feature = "resident-key-support"
+))]
 use webauthn_rs_core::error::WebauthnError;
+#[cfg(any(
+    all(doc, not(doctest)),
+    feature = "attestation",
+    feature = "resident-key-support"
+))]
+use webauthn_rs_core::proto::AttestationCa;
 use webauthn_rs_core::proto::{
-    AttestationCa, AttestationCaList, AuthenticationResult, AuthenticationState, COSEAlgorithm,
-    COSEKey, Credential, CredentialID, ParsedAttestation, RegistrationState,
+    AttestationCaList, AuthenticationResult, AuthenticationState, COSEAlgorithm, COSEKey,
+    Credential, CredentialID, ParsedAttestation, RegistrationState,
 };
 
 /// An in progress registration session for a [Passkey].
@@ -42,6 +53,13 @@ pub struct PasskeyRegistration {
 )]
 pub struct PasskeyAuthentication {
     pub(crate) ast: AuthenticationState,
+}
+
+impl PasskeyAuthentication {
+    /// Borrow persisted keys for provider compatibility inventory without changing the ceremony.
+    pub fn credential_public_keys(&self) -> impl Iterator<Item = &COSEKey> {
+        self.ast.credential_public_keys()
+    }
 }
 
 /// A Passkey for a user. A passkey is a term that covers all possible authenticators that may exist.
@@ -236,6 +254,17 @@ impl AttestedPasskey {
     /// be useful if you want to re-assert your credentials match an updated or changed
     /// ca_list from the time that registration occured. This can also be useful to
     /// re-determine certain properties of your device that may exist.
+    pub fn verify_attestation_with_provider<'a>(
+        &self,
+        ca_list: &'a AttestationCaList,
+        provider: &dyn webauthn_rs_core::provider::CryptoProvider,
+    ) -> Result<&'a AttestationCa, WebauthnError> {
+        self.cred
+            .verify_attestation_with_provider(ca_list, provider)?
+            .ok_or(WebauthnError::AttestationNotVerifiable)
+    }
+
+    /// Recheck attestation using the original Standard provider.
     pub fn verify_attestation<'a>(
         &'_ self,
         ca_list: &'a AttestationCaList,
@@ -333,6 +362,13 @@ pub struct SecurityKeyRegistration {
     pub(crate) ca_list: Option<AttestationCaList>,
 }
 
+impl SecurityKeyRegistration {
+    /// Expose the existing trust configuration for explicit provider compatibility inventory.
+    pub fn attestation_ca_list(&self) -> Option<&AttestationCaList> {
+        self.ca_list.as_ref()
+    }
+}
+
 /// An in progress authentication session for a [SecurityKey].
 ///
 /// WARNING ⚠️  YOU MUST STORE THIS VALUE SERVER SIDE.
@@ -351,6 +387,13 @@ pub struct SecurityKeyAuthentication {
     pub(crate) ast: AuthenticationState,
 }
 
+impl SecurityKeyAuthentication {
+    /// Borrow persisted keys for provider compatibility inventory without changing the ceremony.
+    pub fn credential_public_keys(&self) -> impl Iterator<Item = &COSEKey> {
+        self.ast.credential_public_keys()
+    }
+}
+
 /// A Security Key for a user. These are the legacy "second factor" method of security tokens.
 ///
 /// You should avoid this type in favour of [Passkey] or [AttestedPasskey]
@@ -362,6 +405,11 @@ pub struct SecurityKey {
 }
 
 impl SecurityKey {
+    /// Borrow the unchanged persisted public key for explicit provider readiness checks.
+    pub fn get_public_key(&self) -> &COSEKey {
+        &self.cred.cred
+    }
+
     /// Retrieve a reference to this Security Key's credential ID.
     pub fn cred_id(&self) -> &CredentialID {
         &self.cred.cred_id
@@ -540,6 +588,17 @@ impl AttestedResidentKey {
     /// be useful if you want to re-assert your credentials match an updated or changed
     /// ca_list from the time that registration occured. This can also be useful to
     /// re-determine certain properties of your device that may exist.
+    pub fn verify_attestation_with_provider<'a>(
+        &self,
+        ca_list: &'a AttestationCaList,
+        provider: &dyn webauthn_rs_core::provider::CryptoProvider,
+    ) -> Result<&'a AttestationCa, WebauthnError> {
+        self.cred
+            .verify_attestation_with_provider(ca_list, provider)?
+            .ok_or(WebauthnError::AttestationNotVerifiable)
+    }
+
+    /// Recheck attestation using the original Standard provider.
     pub fn verify_attestation<'a>(
         &'_ self,
         ca_list: &'a AttestationCaList,
@@ -618,6 +677,14 @@ impl From<Credential> for AttestedResidentKey {
 #[cfg(any(all(doc, not(doctest)), feature = "conditional-ui"))]
 pub struct DiscoverableAuthentication {
     pub(crate) ast: AuthenticationState,
+}
+
+#[cfg(any(all(doc, not(doctest)), feature = "conditional-ui"))]
+impl DiscoverableAuthentication {
+    /// Borrow persisted keys for provider compatibility inventory without changing the ceremony.
+    pub fn credential_public_keys(&self) -> impl Iterator<Item = &COSEKey> {
+        self.ast.credential_public_keys()
+    }
 }
 
 /// A key that can be used in discoverable workflows. Within this library [Passkey]s may be

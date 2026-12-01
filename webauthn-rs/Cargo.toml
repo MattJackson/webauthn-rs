@@ -18,7 +18,9 @@ features = ["danger-allow-state-serialisation", "danger-user-presence-only-secur
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["attestation"]
+default = ["attestation", "openssl-provider"]
+openssl-provider = ["webauthn-rs-core/openssl-provider"]
+native-only = ["webauthn-rs-core/native-only"]
 
 preview-features = ["conditional-ui"]
 resident-key-support = []
@@ -31,7 +33,7 @@ danger-user-presence-only-security-keys = []
 
 [dependencies]
 base64urlsafedata.workspace = true
-webauthn-rs-core.workspace = true
+webauthn-rs-core = { path = "../webauthn-rs-core", version = "=0.5.5", default-features = false }
 url = { workspace = true, features = ["serde"] }
 tracing.workspace = true
 serde.workspace = true

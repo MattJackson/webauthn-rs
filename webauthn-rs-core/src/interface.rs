@@ -1,7 +1,6 @@
 //! Extended Structs and representations for Webauthn Operations. These types are designed
 //! to allow persistence and should not change.
 
-use crate::attestation::verify_attestation_ca_chain;
 use crate::error::*;
 pub use crate::internals::AttestationObject;
 use std::fmt;
@@ -17,8 +16,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use openssl::{bn, ec, nid, pkey, x509};
+#[cfg(feature = "openssl-provider")]
+use openssl::{bn, ec, nid, pkey};
 use uuid::Uuid;
+use webauthn_attestation_ca::certificate as x509;
 
 /// Representation of an AAGUID
 /// <https://www.w3.org/TR/webauthn/#aaguid>
@@ -54,6 +55,12 @@ pub struct AuthenticationState {
 }
 
 impl AuthenticationState {
+    /// Borrow persisted credential keys for an explicit provider compatibility inventory.
+    /// This does not change the ceremony, validate an assertion, or admit a provider.
+    pub fn credential_public_keys(&self) -> impl Iterator<Item = &COSEKey> {
+        self.credentials.iter().map(|credential| &credential.cred)
+    }
+
     /// set which credentials the user is allowed to authenticate with. This
     /// is used as part of resident key authentication flows where we need
     /// to inject the set of viable credentials after the client has sent us
@@ -125,6 +132,7 @@ impl ECDSACurve {
     }
 }
 
+#[cfg(feature = "openssl-provider")]
 impl From<&ECDSACurve> for nid::Nid {
     fn from(c: &ECDSACurve) -> Self {
         use ECDSACurve::*;
@@ -150,6 +158,7 @@ pub struct COSEEC2Key {
     pub y: HumanBinaryData,
 }
 
+#[cfg(feature = "openssl-provider")]
 impl TryFrom<&COSEEC2Key> for ec::EcKey<pkey::Public> {
     type Error = openssl::error::ErrorStack;
 
@@ -296,6 +305,15 @@ pub struct CredentialV5 {
 }
 
 impl Credential {
+    /// Recheck attestation with an explicitly selected primitive provider.
+    pub fn verify_attestation_with_provider<'a>(
+        &self,
+        ca_list: &'a AttestationCaList,
+        provider: &dyn crate::provider::CryptoProvider,
+    ) -> Result<Option<&'a AttestationCa>, WebauthnError> {
+        provider.verify_attestation_ca_chain(&self.attestation.data, ca_list, false)
+    }
+
     /// Re-verify this Credential's attestation chain. This re-applies the same process
     /// for certificate authority verification that occurred at registration. This can
     /// be useful if you want to re-assert your credentials match an updated or changed
@@ -308,7 +326,8 @@ impl Credential {
         // Formerly we disabled this due to apple, but they no longer provide
         // meaningful attestation so we can re-enable it.
         let danger_disable_certificate_time_checks = false;
-        verify_attestation_ca_chain(
+        crate::provider::CryptoProvider::verify_attestation_ca_chain(
+            &crate::provider::StandardProvider,
             &self.attestation.data,
             ca_list,
             danger_disable_certificate_time_checks,
