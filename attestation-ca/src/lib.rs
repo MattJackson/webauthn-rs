@@ -1,6 +1,16 @@
+#[cfg(all(feature = "openssl-provider", feature = "native-only"))]
+compile_error!(
+    "OpenSSL and native-only WebAuthn builds are mutually exclusive; disable default features"
+);
+#[cfg(not(any(feature = "openssl-provider", feature = "native-only")))]
+compile_error!("select openssl-provider (Standard) or native-only (explicit qualification build)");
+
 use base64urlsafedata::Base64UrlSafeData;
-use openssl::error::ErrorStack as OpenSSLErrorStack;
-use openssl::{hash, x509};
+pub mod certificate;
+use crate::certificate as x509;
+use certificate::Error as OpenSSLErrorStack;
+#[cfg(feature = "openssl-provider")]
+use openssl::hash;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -90,10 +100,25 @@ impl AttestationCa {
     }
 
     /// Retrieve the Key Identifier for this Attestation Ca
+    #[cfg(feature = "openssl-provider")]
     pub fn get_kid(&self) -> Result<Vec<u8>, OpenSSLErrorStack> {
         self.ca
             .digest(hash::MessageDigest::sha256())
             .map(|bytes| bytes.to_vec())
+    }
+
+    /// An implicit digest provider is deliberately unavailable in a native-only build.
+    #[cfg(not(feature = "openssl-provider"))]
+    pub fn get_kid(&self) -> Result<Vec<u8>, OpenSSLErrorStack> {
+        Err(OpenSSLErrorStack::ProviderRequired)
+    }
+
+    /// Retrieve the unchanged DER SHA-256 identifier using an explicit digest implementation.
+    pub fn get_kid_with_digest<E: From<OpenSSLErrorStack>>(
+        &self,
+        digest: impl FnOnce(&[u8]) -> Result<[u8; 32], E>,
+    ) -> Result<Vec<u8>, E> {
+        Ok(digest(&self.ca.to_der()?)?.to_vec())
     }
 
     fn insert_device(
@@ -204,6 +229,26 @@ impl AttestationCaList {
         Ok(self.cas.insert(att_ca_dgst.into(), att_ca))
     }
 
+    /// Insert using explicitly selected digest primitives; the map encoding is unchanged.
+    pub fn insert_with_digest<E: From<OpenSSLErrorStack>>(
+        &mut self,
+        att_ca: AttestationCa,
+        digest: impl FnOnce(&[u8]) -> Result<[u8; 32], E>,
+    ) -> Result<Option<AttestationCa>, E> {
+        let kid = att_ca.get_kid_with_digest(digest)?;
+        Ok(self.cas.insert(kid.into(), att_ca))
+    }
+
+    /// Parse one PEM trust anchor and compute its identity using the selected digest provider.
+    pub fn from_pem_with_digest<E: From<OpenSSLErrorStack>>(
+        pem: &[u8],
+        digest: impl FnOnce(&[u8]) -> Result<[u8; 32], E>,
+    ) -> Result<Self, E> {
+        let mut list = Self::default();
+        list.insert_with_digest(AttestationCa::new_from_pem(pem)?, digest)?;
+        Ok(list)
+    }
+
     /// Join two CA lists into one, taking all elements from both.
     pub fn union(&mut self, other: &Self) {
         for (o_kid, o_att_ca) in other.cas.iter() {
@@ -247,6 +292,7 @@ impl AttestationCaListBuilder {
         Self::default()
     }
 
+    #[cfg(feature = "openssl-provider")]
     pub fn insert_device_x509(
         &mut self,
         ca: x509::X509,
@@ -273,6 +319,74 @@ impl AttestationCaListBuilder {
         self.cas.insert(kid, att_ca);
 
         Ok(())
+    }
+
+    /// Native-only callers must select the digest provider explicitly.
+    #[cfg(not(feature = "openssl-provider"))]
+    pub fn insert_device_x509(
+        &mut self,
+        _ca: x509::X509,
+        _aaguid: Uuid,
+        _desc_english: String,
+        _desc_localised: BTreeMap<String, String>,
+    ) -> Result<(), OpenSSLErrorStack> {
+        Err(OpenSSLErrorStack::ProviderRequired)
+    }
+
+    /// Add device metadata using the selected digest provider, preserving all map/policy fields.
+    pub fn insert_device_x509_with_digest<E: From<OpenSSLErrorStack>>(
+        &mut self,
+        ca: x509::X509,
+        aaguid: Uuid,
+        desc_english: String,
+        desc_localised: BTreeMap<String, String>,
+        digest: impl FnOnce(&[u8]) -> Result<[u8; 32], E>,
+    ) -> Result<(), E> {
+        let kid = digest(&ca.to_der()?)?.to_vec();
+        let mut att_ca = self.cas.remove(&kid).unwrap_or_else(|| AttestationCa {
+            ca,
+            aaguids: BTreeMap::default(),
+            blanket_allow: false,
+        });
+        att_ca.insert_device(aaguid, desc_english, desc_localised);
+        self.cas.insert(kid, att_ca);
+        Ok(())
+    }
+
+    /// DER import with an explicit digest provider.
+    pub fn insert_device_der_with_digest<E: From<OpenSSLErrorStack>>(
+        &mut self,
+        ca_der: &[u8],
+        aaguid: Uuid,
+        desc_english: String,
+        desc_localised: BTreeMap<String, String>,
+        digest: impl FnOnce(&[u8]) -> Result<[u8; 32], E>,
+    ) -> Result<(), E> {
+        self.insert_device_x509_with_digest(
+            x509::X509::from_der(ca_der)?,
+            aaguid,
+            desc_english,
+            desc_localised,
+            digest,
+        )
+    }
+
+    /// PEM import with an explicit digest provider.
+    pub fn insert_device_pem_with_digest<E: From<OpenSSLErrorStack>>(
+        &mut self,
+        ca_pem: &[u8],
+        aaguid: Uuid,
+        desc_english: String,
+        desc_localised: BTreeMap<String, String>,
+        digest: impl FnOnce(&[u8]) -> Result<[u8; 32], E>,
+    ) -> Result<(), E> {
+        self.insert_device_x509_with_digest(
+            x509::X509::from_pem(ca_pem)?,
+            aaguid,
+            desc_english,
+            desc_localised,
+            digest,
+        )
     }
 
     pub fn insert_device_der(

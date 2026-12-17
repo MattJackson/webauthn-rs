@@ -13,10 +13,16 @@ repository = { workspace = true }
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+default = ["openssl-provider"]
+openssl-provider = ["dep:openssl", "dep:openssl-sys"]
+native-only = ["dep:x509-parser"]
+
 [dependencies]
 base64urlsafedata.workspace = true
 serde.workspace = true
 tracing.workspace = true
-openssl.workspace = true
-openssl-sys.workspace = true
+openssl = { workspace = true, optional = true }
+openssl-sys = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde"] }
+x509-parser = { version = "0.16", default-features = false, optional = true }
