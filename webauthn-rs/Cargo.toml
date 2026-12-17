@@ -33,7 +33,7 @@ danger-user-presence-only-security-keys = []
 
 [dependencies]
 base64urlsafedata.workspace = true
-webauthn-rs-core = { workspace = true, default-features = false }
+webauthn-rs-core = { version = "=0.5.5", default-features = false }
 url = { workspace = true, features = ["serde"] }
 tracing.workspace = true
 serde.workspace = true
